@@ -89,7 +89,7 @@ P(q) = q + poly2*q² + poly3*q³ + poly4*q⁴
 
 The exporter fixes `poly0 = 0` and `poly1 = 1`, and fits `P(q)` to `t(s*q) / s` using 200 evenly spaced angles. The fit is constrained to match the source radius at the maximum fitted angle, so approximation error does not remove the outermost required radius from the supported domain. The affine matrix is `s * K[:2, :2]`, where `K` is the original OpenCV camera matrix. Thus `c = s*fx`, `d = s*K[0,1]`, `e = s*K[1,0]`, and `f = s*fy`. For an ordinary OpenCV camera matrix, `e` is zero. Nonzero skew is retained in `d`.
 
-The polynomial's argument, result, and coefficients are dimensionless. The affine coefficients and `centerX = K[0,2]`, `centerY = K[1,2]` are measured in pixels at `widthPixels` by `heightPixels`. The principal point uses the OpenCV top-left origin, with X increasing right and Y increasing down; it is an absolute image position, not an offset from the image center. The exporter preserves these axes for OpenAthena. The script reads the native image raster without applying EXIF display rotation and rejects mixed image dimensions.
+The polynomial's argument, result, and coefficients are dimensionless. The affine coefficients and `centerX = K[0,2]`, `centerY = K[1,2]` are measured in pixels at `widthPixels` by `heightPixels`. The principal point uses OpenCV integer pixel centers: `(0,0)` is the center of the top-left pixel, with X increasing right and Y increasing down. It is an absolute image position, not an offset from the image center. The exporter preserves these axes for OpenAthena. The script reads the native image raster without applying EXIF display rotation and rejects mixed image dimensions. Standard resizing maps an output pixel `x` back to native coordinate `(x + 0.5) * nativeWidth / outputWidth - 0.5`; Core uses this convention, including centered crop/zoom handling.
 
 `centerX` and `centerY` are optional in OpenAthena: when absent, it assumes the image center, `(widthPixels / 2, heightPixels / 2)`. Calibration can reveal a different principal point, so the exporter includes the measured values to preserve the fitted model.
 
@@ -99,7 +99,9 @@ Even when all four OpenCV distortion coefficients are zero, a fisheye camera fol
 
 ## Fisheye fit range and diagnostics
 
-The converter estimates the required angular range from the image's corner radii after undoing the full OpenCV affine matrix. It restricts inversion to the positive-slope radial branch connected to the optical axis and to the front hemisphere (`0 <= alpha <= pi/2`). If the source polynomial reaches a stationary point or folds before it can cover the required range, export fails. Corners beyond the front hemisphere are allowed, but are flagged as outside the fit. Such a corner can be part of a rectangular raster without being part of the usable fisheye image circle. Export also fails if the fitted quartic's slope is not strictly positive throughout the fit range. This check does not establish validity beyond that range.
+The converter estimates the required angular range from the image's corner radii after undoing the full OpenCV affine matrix. It restricts inversion to the increasing radial branch connected to the optical axis and to the front hemisphere (`0 <= alpha <= pi/2`). If the source polynomial folds before it can cover the required range, export fails. Corners beyond the front hemisphere are allowed, but are flagged as outside the fit. Such a corner can be part of a rectangular raster without being part of the usable fisheye image circle. Export also fails if the fitted quartic decreases anywhere in the fit range. This check does not establish validity beyond that range.
+
+An isolated zero slope is allowed when the mapping remains increasing on both sides. Near a stationary point, cancellation can hide a narrow fold or falsely reject a valid mapping. The converter checks uncertain derivative signs using exact arithmetic on the stored floating-point coefficients, including their derivative multipliers.
 
 Review the reported fit range, supported domain, and conversion errors. The two types of error answer different questions:
 
@@ -182,3 +184,32 @@ After installing the requirements, run the offline regression tests from this di
 python3 -m unittest discover -s tests -v
 ```
 
+To also check the exported JSON against the actual OpenAthena Core Java
+corrector, install JDK 17 or later and run:
+
+```bash
+python3 tests/verify_core_fisheye.py --core ../OpenAthenaCore
+```
+
+Use `--javac` and `--java` if the desired JDK is not on your PATH. This optional
+check compiles only the corrector into a temporary directory and compares
+80,776 independently projected OpenCV rays across eight synthetic calibrations.
+It includes skew, shifted optical centers, narrow views, and the image-circle
+boundary. General OpenCV models are checked against their reported conversion
+error; exact submodels must agree to numerical precision. No network or image
+dataset is required. This verifies the conversion and inverse, not field accuracy.
+
+For the full runtime pipeline, first compile Core with JDK 17 or later from
+its `core` directory (`mvn -Dmaven.buildNumber.skip=true -DskipTests compile`).
+Then run from this project:
+
+```bash
+python3 tests/verify_core_pipeline.py --core ../OpenAthenaCore
+```
+
+This checks 768 cases through JSON export, REST field handling, caching,
+resizing/zoom, camera orientation, and synthetic flat-terrain intersection.
+OpenCV supplies independent resampling and ray references. The ground-position
+comparison allows for Core's existing terrain stepping tolerance; it does not
+establish accuracy against surveyed terrain. `--java` and `--javac` select a
+specific JDK here as well.

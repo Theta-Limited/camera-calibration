@@ -4,6 +4,7 @@ import glob
 import json
 import os
 import sys
+from fractions import Fraction
 
 import cv2
 import numpy as np
@@ -252,20 +253,43 @@ def _real_roots_in_interval(coefficients, upper):
                   and 0.0 < root.real < upper)
 
 
+def _polynomial_sign(argument, coefficients, factors):
+    """Return the slope sign without losing a shallow fold to cancellation.
+
+    Keep integer derivative factors separate: rounding e.g. 3*k1 before
+    evaluation can change the sign at a nearly stationary point. Exact binary
+    fractions are needed only when ordinary evaluation cannot resolve it.
+    """
+    scaled = np.asarray(coefficients) * factors
+    value = np.polynomial.polynomial.polyval(argument, scaled)
+    magnitude = np.polynomial.polynomial.polyval(abs(argument), np.abs(scaled))
+    if np.isfinite(value) and abs(value) > 32.0 * np.finfo(float).eps * magnitude:
+        return 1 if value > 0.0 else -1
+    x = Fraction(float(argument))
+    exact = Fraction(0)
+    for coefficient, factor in zip(reversed(coefficients), reversed(factors)):
+        exact = exact * x + Fraction(float(coefficient)) * int(factor)
+    return (exact > 0) - (exact < 0)
+
+
 def _opencv_fisheye_branch_limit(distortion):
     # theta_d'(theta) is a quartic in z=theta^2. Its extrema partition
     # that quartic into monotone intervals, so even a narrow fold is detected.
-    derivative = np.concatenate(([1.0], distortion * [3.0, 5.0, 7.0, 9.0]))
+    coefficients = np.concatenate(([1.0], distortion))
+    factors = [1, 3, 5, 7, 9]
+    derivative = coefficients * factors
     limit_squared = (np.pi / 2.0)**2
     critical = _real_roots_in_interval(
         np.polynomial.polynomial.polyder(derivative), limit_squared
     )
     lower = 0.0
     for upper in critical + [limit_squared]:
-        if np.polynomial.polynomial.polyval(upper, derivative) <= 0.0:
+        # A zero slope without a sign change is a stationary inflection of
+        # the radial mapping, not a fold; its inverse remains single-valued.
+        if _polynomial_sign(upper, coefficients, factors) < 0:
             for _ in range(80):
                 middle = (lower + upper) / 2.0
-                if np.polynomial.polynomial.polyval(middle, derivative) > 0.0:
+                if _polynomial_sign(middle, coefficients, factors) > 0:
                     lower = middle
                 else:
                     upper = middle
@@ -300,8 +324,8 @@ def estimate_fisheye_theta_max(mtx, dist, width_pixels, height_pixels):
         raise ValueError("OpenCV fisheye polynomial has no usable increasing branch")
     if radius >= maximum_radius:
         if upper < np.pi / 2.0:
-            raise ValueError("OpenCV fisheye radial slope reaches zero before covering the image; "
-                             "check the calibration for a stationary point or fold")
+            raise ValueError("OpenCV fisheye radial mapping folds before covering the image; "
+                             "check the calibration")
         # A circular fisheye image can have raster corners outside its supported
         # front hemisphere. Do not extrapolate the polynomial behind the camera.
         return upper
@@ -319,8 +343,10 @@ def _validate_pix4d_polynomial(parameters, q_max):
     coefficients = [parameters[f"poly{i}"] for i in range(5)]
     derivative = np.polynomial.polynomial.polyder(coefficients)
     critical = _real_roots_in_interval(np.polynomial.polynomial.polyder(derivative), q_max)
-    slopes = np.polynomial.polynomial.polyval([0.0, *critical, q_max], derivative)
-    if not np.all(np.isfinite(slopes)) or np.min(slopes) <= 0.0:
+    if not np.all(np.isfinite(derivative)) or any(
+        _polynomial_sign(q, coefficients[1:], [1, 2, 3, 4]) < 0
+        for q in [0.0, *critical, q_max]
+    ):
         raise ValueError("Fitted PIX4D polynomial is not strictly increasing over the fitting range; "
                          "a quartic cannot safely represent this calibration")
 
